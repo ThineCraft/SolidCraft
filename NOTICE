@@ -3,6 +3,16 @@ Copyright (c) 2026 SolidCraft contributors.
 Licensed under the MIT License or the Apache License, Version 2.0, at your option
 (LICENSE-MIT, LICENSE-APACHE).
 
+Branding and artwork
+
+SolidCraft's branding and artwork are not under MIT OR Apache-2.0: the SolidCraft name, logo, app
+icon and brand kit (assets/branding, assets/icons/app) and the interface icon artwork (the SVG
+masters in crates/look/icons/design/svg) are under the SolidCraft Brand Licence (LICENSE-BRAND).
+They may be used, changed and contributed to as part of SolidCraft; using them in anything else
+needs the maintainers' written permission. All code, including the UI kit, the theme and the
+look's code and built-in themes, is under MIT OR Apache-2.0. Third-party fonts keep their own
+licences.
+
 Third-party material
 
 Software dependencies are listed in Cargo.lock; their licences are in THIRD-PARTY-LICENSES.txt
@@ -29,10 +39,10 @@ per-file list is in ATTRIBUTION.md.
 
 SolidCraft is an independent project and is not affiliated with, sponsored by or endorsed by
 Autodesk, Dassault Systèmes, PTC, Siemens, Blender or any other CAD vendor. Fusion, AutoCAD,
-Inventor, Alias and Tinkercad are trademarks of Autodesk, Inc.; SolidWorks is a trademark of
-Dassault Systèmes; Onshape and Creo are trademarks of PTC; Blender is a trademark of the Blender
-Foundation. Product names appear only to describe compatibility, such as the mouse navigation
-presets in Preferences › Navigation and file formats from public specifications.
+Inventor, Alias and Tinkercad are trademarks of Autodesk, Inc.; SolidWorks and CATIA are
+trademarks of Dassault Systèmes; Onshape and Creo are trademarks of PTC; Blender is a trademark
+of the Blender Foundation. Product names appear only to describe compatibility, such as the mouse
+navigation presets in Preferences › Navigation and file formats from public specifications.
 
 Changes made for ShareCraft
 
@@ -41,3 +51,7 @@ apps/solidcraft-web/index.html: the service worker is not registered when the pa
 apps/solidcraft-web/index.html: removed the social-preview (og: and twitter:) tags that pointed at the upstream site. 2026-11-10
 apps/solidcraft-web/loading-logo.svg: added a plain neutral loading shape, used instead of the SolidCraft mark animation. 2026-11-10
 crates/ui-egui/src/help.rs: About says the app is based on SolidCraft by Tangency Labs and is not endorsed by them. 2026-11-10
+Merged with the original at bc4acd7dd4. 2026-12-13
+apps/solidcraft/Cargo.toml, apps/solidcraft-web/Cargo.toml: built without the usage statistics. 2026-12-13
+apps/solidcraft/src/lib.rs, apps/solidcraft-web/src/main.rs: no problem reports to the ticket server of the original. 2026-12-13
+crates/ui-egui/src/links.rs, home.rs, prefs/general.rs: the donation and chat links and their preferences are not shown. 2026-12-13

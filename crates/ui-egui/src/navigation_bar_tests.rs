@@ -1,20 +1,187 @@
-use super::*;
-use crate::navigation_bar_view::measure;
+//! SolidCraft's navigation slots on the kit's navigation bar: its catalogue, icons and commands,
+//! and bars measured in its viewport.
+use crate::navigation::NavCaps;
+use crate::navigation_bar::*;
+use crate::navigation_slots::{CATALOGUE, SELECTION_MODE_ICONS, selection_mode_icons};
+use crate::ui_kit::nav_bar_layout::measure;
+use crate::ui_kit::{NavigationEdge, NavigationKind, NavigationSize};
 use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
+fn bar_test_context() -> egui::Context {
+    // The catalog is process-wide. Install the application's labels before a
+    // kit-only fixture can claim it with its smaller set of test messages.
+    crate::test_support::host_data();
+    crate::ui_kit::test_support::context()
+}
+
+#[test]
+fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = ["visual_style", "separator", "pan", "separator", "fit"].map(str::to_owned).into();
+    h.settle();
+    let describe = |h: &mut crate::scenario::Harness| {
+        h.call("ui.describe", json!({}))["result"]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["role"] == "view_navigation")
+            .unwrap()
+            .clone()
+    };
+    let module = describe(&mut h);
+    assert_eq!(module["visible"], true);
+    let rows = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().take(5).map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["navigation/visual_style", "navigation/separator:1", "navigation/pan", "navigation/separator:2", "navigation/fit"]
+    );
+    let pan = &rows[2];
+    assert_eq!(pan["kind"]["action"]["action"]["command"], json!({"id":"view.tool","params":{"tool":"pan"}}));
+    let activate = |h: &mut crate::scenario::Harness, row: &serde_json::Value| {
+        let reply = h.call_queued("ui.intent", json!({"instance":module["instance"],"node":row["id"],"act":"activate","phase":"commit"})).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+    };
+    activate(&mut h, pan);
+    assert_eq!(h.app.viewport.nav, Some(crate::viewport::NavMode::Pan));
+    let styles = rows[0]["kind"]["menu"]["children"].as_array().unwrap();
+    let wireframe = styles.iter().find(|row| row["kind"]["action"]["action"]["command"]["params"]["style"] == "wireframe").unwrap();
+    activate(&mut h, &rows[0]);
+    h.frames(2);
+    assert!(crate::scenario::rect_of("nav:style:wireframe").is_some());
+    activate(&mut h, wireframe);
+    assert_eq!(h.app.ui.visual_style, 2);
+    let after = describe(&mut h);
+    let slots = &after["root"]["kind"]["group"]["children"];
+    assert_eq!(slots[2]["kind"]["action"]["pressed"], true);
+    assert_eq!(slots[0]["kind"]["menu"]["icon"], "style_wireframe");
+    assert_eq!(
+        slots[0]["kind"]["menu"]["children"].as_array().unwrap().iter().find(|row| row["id"] == wireframe["id"]).unwrap()["kind"]["action"]["checked"],
+        true
+    );
+    let rows = slots[0]["kind"]["menu"]["children"].as_array().unwrap();
+    let tip = rows.iter().find(|row| row["kind"]["text"]["role"] == "hint").unwrap();
+    assert_eq!(
+        tip["kind"]["text"]["text"]["msg"],
+        json!({
+            "id": "navbar.value_tip",
+            "args": {
+                "name": {"text": h.app.tr_by_id("navbar.visual_style")},
+                "value": {"text": h.app.tr_by_id("navbar.style.wireframe")}
+            }
+        })
+    );
+}
+
+#[test]
+fn control_view_navigation_sets_the_display_checkbox_and_clicks_it_back() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["display".into()];
+    h.settle();
+    let result = h.call("ui.describe", json!({"module":"navigation"}));
+    let module = &result["result"]["modules"][0];
+    let menu = &module["root"]["kind"]["group"]["children"][0];
+    let row = menu["kind"]["menu"]["children"].as_array().unwrap().iter().find(|row| row["id"] == "navigation/display/tool_cursor").unwrap();
+    let before = h.app.ui.tool_cursor;
+    assert_eq!(row["kind"]["value"]["value"], json!({"bool":before}));
+    for _ in 0..2 {
+        let intent = json!({"instance":module["instance"], "node":row["id"], "act":{"set":{"bool":!before}}, "phase":"commit"});
+        let reply = h.call_queued("ui.intent", intent).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+        assert_eq!(h.app.ui.tool_cursor, !before);
+    }
+    crate::test_support::click(&mut h, "nav:slot:display");
+    h.frames(2);
+    crate::test_support::click(&mut h, "view:tool_cursor");
+    assert_eq!(h.app.ui.tool_cursor, before);
+}
+
+#[test]
+fn control_view_navigation_describes_isolate_as_disabled_without_a_selection() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["isolate".into()];
+    let reply = h.call("ui.describe", json!({"module":"navigation"}));
+    let slot = &reply["result"]["modules"][0]["root"]["kind"]["group"]["children"][0];
+    assert_eq!(slot["id"], "navigation/isolate");
+    assert!(slot["kind"]["action"]["availability"]["disabled"].is_object());
+    assert_eq!(slot["kind"]["action"]["pressed"], false);
+}
+
+#[test]
+fn view_navigation_reuses_idle_placement_and_refreshes_open_menu_choices() {
+    let mut h = crate::scenario::Harness::new();
+    let initial = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&initial, &h.app.navigation_placement(&h.ctx).unwrap()));
+    h.app.preferences.scale_bar = !h.app.preferences.scale_bar;
+    let updated = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&initial, &updated));
+    use crate::ui_kit::present::view_navigation::child;
+    let display = child(&updated.root, "display").unwrap();
+    let crate::ui_intent::NodeKind::Action(a) = &child(display, "scale_bar").unwrap().kind else { panic!("scale bar action") };
+    assert_eq!(a.checked, Some(h.app.preferences.scale_bar));
+    h.app.preferences.navigation_bar.slots = vec!["fit".into()];
+    let customised = h.app.navigation_placement(&h.ctx).unwrap();
+    assert!(child(&customised.root, "display").is_none());
+    assert!(child(&customised.root, "fit").is_some());
+}
+
+#[test]
+fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
+    let mut h = crate::scenario::Harness::new();
+    let slots = ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "visual_style", "display"];
+    let old = json!({"pick_bodies":true, "preferences":{"navigation_bar":{"slots":slots,"edge":"top"}}});
+    h.app.load_prefs(&old.to_string());
+    assert_eq!(
+        h.app.preferences.navigation_bar.slots,
+        ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+    );
+    assert_eq!(h.app.preferences.navigation_bar.edge, NavigationEdge::Top);
+    assert_eq!(h.app.ui.pick_mode, solidcraft_engine::PickMode::Bodies);
+
+    h.app.preferences.navigation_bar.remove(8).unwrap();
+    let saved = h.app.prefs();
+    h.app.load_prefs(&saved);
+    assert_eq!(h.app.preferences.navigation_bar.slots, slots);
+
+    let mut custom = old;
+    custom["preferences"]["navigation_bar"]["slots"] = json!(["home", "fit"]);
+    h.app.load_prefs(&custom.to_string());
+    assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
+}
+
 #[test]
 fn selection_mode_icons_resolve_to_real_masters() {
+    crate::navigation_slots::install();
     assert_eq!(SELECTION_MODE_ICONS.len(), 6);
-    for (mode, icon) in SELECTION_MODE_ICONS {
+    for (mode, icon) in selection_mode_icons() {
         let resolved = crate::icon_svg::resolve(icon);
-        assert!(!resolved.placeholder, "{mode}: {icon}");
-        assert_eq!(resolved.master, *icon);
+        assert!(!resolved.placeholder, "{mode:?}: {icon}");
+        assert_eq!(resolved.master, icon);
     }
 }
 
 #[test]
+fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
+    crate::navigation_slots::install();
+    let slot = find("selection_mode").unwrap();
+    assert_eq!(selection_mode_icons().map(|(mode, _)| mode).collect::<Vec<_>>(), solidcraft_engine::PickMode::ALL);
+    for (mode, icon) in selection_mode_icons() {
+        let ui = crate::UiState { pick_mode: mode, ..Default::default() };
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+    }
+    // The menus whose icon shows the setting they hold offer "Shows: Icon and value / Icon only".
+    let holds_value = |id| !find(id).unwrap().value_icons.is_empty();
+    assert!(holds_value("selection_mode") && holds_value("visual_style") && !holds_value("display"));
+    // The selection menu is a small icon like the bar's other buttons; its tooltip names the mode.
+    assert_eq!(NavigationBar::default().menu_display("selection_mode"), MenuDisplay::IconOnly);
+}
+
+#[test]
 fn slot_icons_follow_current_style_and_display_toggle_meanings() {
+    crate::navigation_slots::install();
     let slot = find("visual_style").unwrap();
     for (style, icon) in [(0, "style_shaded_edges"), (1, "style_shaded"), (2, "style_wireframe"), (3, "style_hidden_edges")] {
         assert_eq!(slot.current_icon(style), icon);
@@ -31,12 +198,13 @@ fn slot_icons_follow_current_style_and_display_toggle_meanings() {
 
 #[test]
 fn slot_catalogue_uses_registered_commands_and_existing_icons() {
+    crate::navigation_slots::install();
     let mut ids = std::collections::BTreeSet::new();
     for slot in CATALOGUE {
         assert!(ids.insert(slot.id), "duplicate catalogue id {}", slot.id);
         match slot.command {
-            Some(command) => assert!(solidcraft_engine::find_command(command).is_some(), "{}", slot.id),
-            None => assert!(["projection", "display", "separator"].contains(&slot.id)),
+            Some(command) => assert!(solidcraft_engine_app::find_command(command).is_some(), "{}", slot.id),
+            None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate"].contains(&slot.id)),
         }
         if slot.kind != NavigationKind::Separator {
             assert!(!crate::icon_svg::resolve(slot.icon).placeholder, "{}: {}", slot.id, slot.icon);
@@ -46,17 +214,18 @@ fn slot_catalogue_uses_registered_commands_and_existing_icons() {
 
 #[test]
 fn measured_bar_drops_labels_then_overflows_in_order_without_compass_overlap() {
+    crate::navigation_slots::install();
     let prefs = NavigationBar { labels: Labels::Labels, ..Default::default() };
     for width in [5.0, 39.0, 46.0, 90.0, 160.0, 250.0, 310.0, 700.0, 1400.0] {
         for height in [30.0, 80.0, 130.0, 240.0, 720.0] {
             let canvas = Rect::from_min_size(pos2(20.0, 30.0), vec2(width, height));
-            let bar = measure(canvas, &prefs, NavCaps::MODEL, |_| 50.0);
+            let bar = measure(canvas, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0);
             let layout = crate::viewport_layout::Layout::with_content(
                 canvas,
                 canvas,
                 &[],
                 1.0,
-                crate::prefs::NavigatorStyle::Cube,
+                crate::prefs::NavigatorStyle::Custom,
                 egui::Vec2::ZERO,
                 bar.rect,
             );
@@ -82,19 +251,42 @@ fn measured_bar_drops_labels_then_overflows_in_order_without_compass_overlap() {
         }
     }
     let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 720.0));
-    assert!(measure(wide, &prefs, NavCaps::MODEL, |_| 50.0).labels);
-    let middle = Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 720.0));
-    let bar = measure(middle, &prefs, NavCaps::MODEL, |_| 50.0);
+    assert!(measure(wide, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0).labels);
+    // The default row without labels or menu values is 382 wide, with 12 at each edge: 406.
+    let middle = Rect::from_min_size(pos2(0.0, 0.0), vec2(430.0, 720.0));
+    let bar = measure(middle, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0);
     assert!(!bar.labels && bar.overflow.is_empty(), "text disappears before slots fold");
+}
+
+/// #8120: in a narrow view the slots before Isolate fold into More and Isolate stays on the bar;
+/// with no room even for it, it folds like the rest.
+#[test]
+fn a_narrow_bar_folds_other_slots_before_isolate() {
+    crate::navigation_slots::install();
+    let mut prefs = NavigationBar::default();
+    prefs.slots.push("isolate".into());
+    let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(250.0, 720.0));
+    let bar = measure(narrow, &prefs, |_| true, |_| 50.0);
+    assert!(!bar.overflow.is_empty(), "the view is too narrow for every slot");
+    assert_eq!(bar.slots.last().map(|(slot, _)| slot.id), Some("isolate"), "Isolate stays, last on the row");
+    assert!(!bar.overflow.iter().any(|slot| slot.id == "isolate"));
+    assert!(narrow.contains_rect(bar.rect));
+    let order: Vec<_> =
+        bar.slots.iter().map(|(slot, _)| slot.id).filter(|id| *id != "isolate").chain(bar.overflow.iter().map(|slot| slot.id)).collect();
+    assert_eq!(order, NavigationBar::default().slots, "the others keep their order across the row and More");
+    let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(90.0, 720.0));
+    let bar = measure(tiny, &prefs, |_| true, |_| 50.0);
+    assert!(bar.slots.is_empty() && bar.overflow.last().is_some_and(|slot| slot.id == "isolate"), "no room: everything folds");
 }
 
 #[test]
 fn measured_bar_honours_size_position_and_ignores_unknown_slots() {
+    crate::navigation_slots::install();
     let canvas = Rect::from_min_size(pos2(20.0, 30.0), vec2(700.0, 500.0));
     for size in [NavigationSize::Compact, NavigationSize::Regular] {
         for position in [Position::Centre, Position::Left, Position::Right] {
             let prefs: NavigationBar = serde_json::from_value(json!({"slots":["future", "pan", "fit"], "size":size, "position":position})).unwrap();
-            let bar = measure(canvas, &prefs, NavCaps::MODEL, |_| 0.0);
+            let bar = measure(canvas, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
             assert_eq!(bar.slots.iter().map(|(slot, _)| slot.id).collect::<Vec<_>>(), ["pan", "fit"]);
             assert!(bar.slots.iter().all(|(_, rect)| rect.height() == size.points()));
             match position {
@@ -108,6 +300,7 @@ fn measured_bar_honours_size_position_and_ignores_unknown_slots() {
 
 #[test]
 fn a_bar_on_the_top_edge_sits_under_the_top_and_keeps_the_corner_controls_below_it() {
+    crate::navigation_slots::install();
     use crate::ui_kit::NAV_BOTTOM;
     // Older settings have no edge and keep the bar at the bottom; a bad value recovers the same way.
     let old: NavigationBar = serde_json::from_value(json!({"position": "right"})).unwrap();
@@ -121,16 +314,16 @@ fn a_bar_on_the_top_edge_sits_under_the_top_and_keeps_the_corner_controls_below_
         for edge in [NavigationEdge::Bottom, NavigationEdge::Top] {
             let prefs: NavigationBar = serde_json::from_value(json!({"position": position, "edge": edge})).unwrap();
             assert_eq!(serde_json::to_value(&prefs).unwrap()["edge"], if edge == NavigationEdge::Top { "top" } else { "bottom" });
-            let bar = measure(canvas, &prefs, NavCaps::MODEL, |_| 50.0);
+            let bar = measure(canvas, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0);
             match edge {
                 NavigationEdge::Bottom => assert_eq!(bar.rect.bottom(), canvas.bottom() - NAV_BOTTOM),
                 NavigationEdge::Top => assert_eq!(bar.rect.top(), canvas.top() + NAV_BOTTOM),
             }
             for corner in [egui::Vec2::ZERO, vec2(120.0, 32.0)] {
                 let layout =
-                    crate::viewport_layout::Layout::with_content(canvas, canvas, &[], 1.0, crate::prefs::NavigatorStyle::Cube, corner, bar.rect);
+                    crate::viewport_layout::Layout::with_content(canvas, canvas, &[], 1.0, crate::prefs::NavigatorStyle::Custom, corner, bar.rect);
                 // The axis view keeps its full size: on top, it moves down past the bar instead.
-                assert_eq!(layout.axis_view.width(), crate::viewport::axis_view_size(crate::prefs::NavigatorStyle::Cube));
+                assert_eq!(layout.axis_view.width(), crate::viewport::axis_view_size(crate::prefs::NavigatorStyle::Custom));
                 assert!(!layout.axis_view.intersect(bar.rect).is_positive(), "{position:?} {edge:?}");
                 assert!(!layout.confirm.intersect(bar.rect).is_positive(), "{position:?} {edge:?}");
                 assert!(!layout.confirm.intersect(layout.axis_view).is_positive(), "{position:?} {edge:?}");
@@ -141,6 +334,7 @@ fn a_bar_on_the_top_edge_sits_under_the_top_and_keeps_the_corner_controls_below_
 
 #[test]
 fn navigation_slot_visuals_never_use_focus_as_a_fill() {
+    crate::navigation_slots::install();
     use crate::ui_kit::{NavigationFill, navigation_visual};
     for kind in [NavigationKind::Action, NavigationKind::Tool, NavigationKind::Toggle, NavigationKind::Menu] {
         for keyboard_focus in [false, true] {
@@ -172,6 +366,7 @@ fn navigation_slot_visuals_never_use_focus_as_a_fill() {
 
 #[test]
 fn navigation_slot_pointer_clicks_release_focus_and_leave_no_fill() {
+    crate::navigation_slots::install();
     use crate::ui_kit::{NavigationButton, navigation_button};
     use egui::{Color32, Event, RawInput, Shape};
     use solidcraft_theme::Tokens;
@@ -192,7 +387,7 @@ fn navigation_slot_pointer_clicks_release_focus_and_leave_no_fill() {
     }
 
     for kind in [NavigationKind::Action, NavigationKind::Tool, NavigationKind::Toggle] {
-        let ctx = crate::ui_kit::test_support::context();
+        let ctx = bar_test_context();
         let bounds = Rect::from_min_size(pos2(20.0, 30.0), vec2(26.0, 26.0));
         let draw = |events, selected| {
             let mut focused = false;
@@ -240,6 +435,7 @@ fn navigation_slot_pointer_clicks_release_focus_and_leave_no_fill() {
 
 #[test]
 fn navigation_list_operations_check_indices_caps_duplicates_and_separators() {
+    crate::navigation_slots::install();
     let mut bar = NavigationBar { slots: Vec::new(), ..Default::default() };
     assert!(bar.insert(1, "pan").is_err());
     assert!(bar.insert(0, "unknown").is_err());
@@ -284,10 +480,11 @@ fn navigation_list_operations_check_indices_caps_duplicates_and_separators() {
 
 #[test]
 fn navigation_menu_options_round_trip_and_old_lists_load() {
+    crate::navigation_slots::install();
     let old: NavigationBar = serde_json::from_value(json!({"slots":["visual_style","display","future"]})).unwrap();
     assert_eq!(old.slots, ["visual_style", "display", "future"]);
     assert_eq!(old.menu_display("visual_style"), MenuDisplay::IconOnly);
-    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconAndValue);
+    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconOnly);
     assert_eq!(old.menu_display("render_mode"), MenuDisplay::IconAndValue);
     let value = json!({"slots":["visual_style","display"], "slot_options":{"visual_style":{"shows":"icon_and_value"}}});
     validate(&value).unwrap();
@@ -305,6 +502,7 @@ fn navigation_menu_options_round_trip_and_old_lists_load() {
 
 #[test]
 fn navigation_drop_index_handles_edges_empty_and_hostile_coordinates() {
+    crate::navigation_slots::install();
     use crate::ui_kit::drop_index;
     for (x, gap) in [(-100.0, 0), (9.0, 0), (10.0, 1), (29.0, 1), (30.0, 2), (100.0, 2), (f32::NAN, 2), (f32::INFINITY, 2)] {
         assert_eq!(drop_index(x, [10.0, 30.0]), gap);
@@ -314,20 +512,22 @@ fn navigation_drop_index_handles_edges_empty_and_hostile_coordinates() {
 
 #[test]
 fn navigation_menu_value_width_is_independent_of_global_button_labels() {
+    crate::navigation_slots::install();
     let mut bar = NavigationBar { slots: vec!["visual_style".into(), "display".into()], ..Default::default() };
     let content = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 200.0));
-    let before = measure(content, &bar, NavCaps::MODEL, |_| 100.0);
+    let before = measure(content, &bar, |slot| NavCaps::MODEL.shows(slot), |_| 100.0);
     bar.slot_options.insert("visual_style".into(), SlotOptions { shows: MenuDisplay::IconAndValue });
-    let value = measure(content, &bar, NavCaps::MODEL, |_| 100.0);
+    let value = measure(content, &bar, |slot| NavCaps::MODEL.shows(slot), |_| 100.0);
     assert_eq!(value.slots[0].1.width(), before.slots[0].1.width() + 100.0 + crate::ui_kit::NAV_MENU_GAP);
     assert_eq!(value.slots[1].1.width(), before.slots[1].1.width());
     bar.labels = Labels::Labels;
-    let labels = measure(content, &bar, NavCaps::MODEL, |_| 100.0);
+    let labels = measure(content, &bar, |slot| NavCaps::MODEL.shows(slot), |_| 100.0);
     assert_eq!(labels.slots.iter().map(|(_, rect)| *rect).collect::<Vec<_>>(), value.slots.iter().map(|(_, rect)| *rect).collect::<Vec<_>>());
 }
 
 #[test]
 fn navigation_drop_adds_moves_removes_and_rejects_stale_sources() {
+    crate::navigation_slots::install();
     let mut bar = NavigationBar { slots: vec!["separator".into(), "pan".into(), "separator".into()], ..Default::default() };
     let original = bar.slots.clone();
     assert_eq!(bar.drop_slot(&original, Some(2), "separator", Some(0)).unwrap(), Some(0));
@@ -346,6 +546,7 @@ fn navigation_drop_adds_moves_removes_and_rejects_stale_sources() {
 
 #[test]
 fn navigation_board_metrics_and_state_colors_are_shared_in_both_themes() {
+    crate::navigation_slots::install();
     use crate::ui_kit::*;
     assert_eq!(NavigationSize::default(), NavigationSize::Regular);
     for (size, button, icon, height, radius, button_radius) in
@@ -370,11 +571,13 @@ fn navigation_board_metrics_and_state_colors_are_shared_in_both_themes() {
         assert_eq!(navigation_fill(&tokens, NavigationFill::Hover), Some(tokens.nav_hover));
         assert_eq!(navigation_fill(&tokens, NavigationFill::Press), Some(tokens.nav_press));
         assert_eq!(navigation_fill(&tokens, NavigationFill::Active), Some(tokens.selected_bg));
+        assert_eq!(navigation_fill(&tokens, NavigationFill::Strong), Some(tokens.form_primary_fill));
+        assert_eq!(navigation_ink(&tokens, NavigationFill::Strong), tokens.on_accent);
         let frame = navigation_popup_frame();
         assert_eq!(frame.fill, tokens.dialog_body);
-        assert_eq!(frame.stroke, egui::Stroke::new(NAV_BORDER, tokens.dialog_border));
-        assert_eq!(frame.corner_radius, egui::CornerRadius::same(10));
-        assert_eq!(frame.inner_margin, egui::Margin::same(5));
+        assert_eq!(frame.stroke, Menu::frame().stroke);
+        assert_eq!(frame.corner_radius, Menu::frame().corner_radius);
+        assert_eq!(frame.inner_margin, Menu::frame().inner_margin);
         assert_eq!(frame.shadow, Container::menu_frame().shadow, "navigation inherits the shared popup elevation");
     }
     assert_eq!((NAV_POPUP_WIDTH, NAV_CONTEXT_WIDTH, NAV_MORE_WIDTH, NAV_POPUP_GAP), (244.0, 232.0, 200.0, 6.0));
@@ -386,27 +589,33 @@ fn navigation_board_metrics_and_state_colors_are_shared_in_both_themes() {
 
 #[test]
 fn navigation_board_popup_width_includes_its_border_and_padding() {
+    crate::navigation_slots::install();
     use crate::ui_kit::*;
-    let ctx = crate::ui_kit::test_support::context();
+    let ctx = bar_test_context();
     for tokens in [solidcraft_theme::Tokens::light(), solidcraft_theme::Tokens::dark()] {
         let _theme = solidcraft_theme::scoped_tokens(tokens);
         for width in [NAV_POPUP_WIDTH, NAV_CONTEXT_WIDTH, NAV_MORE_WIDTH] {
+            let bounds = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(width, 300.0));
             let mut outer = Rect::NOTHING;
             let mut row = Rect::NOTHING;
-            crate::ui_kit::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-                outer = ui
-                    .scope(|ui| {
-                        navigation_menu(ui, width, |ui| {
-                            row = NavigationMenuRow::new("fit", "Fit", "fit").show(ui).rect;
-                        })
-                    })
-                    .response
-                    .rect;
-            });
-            assert_eq!(outer.width(), width);
-            assert_eq!(row.height(), NAV_MENU_ROW);
-            assert_eq!(row.left() - outer.left(), f32::from(NAV_POPUP_PADDING) + NAV_BORDER);
-            assert_eq!(outer.right() - row.right(), f32::from(NAV_POPUP_PADDING) + NAV_BORDER);
+            for _ in 0..3 {
+                crate::ui_kit::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                    let output = Menu::popup_with_bounds(
+                        ui.ctx(),
+                        egui::Id::unique(("navigation_width_fixture", width.to_bits())),
+                        MenuAnchor::Point(bounds.min),
+                        &[Item::action("fit", "Fit", "fit")],
+                        false,
+                        bounds,
+                    );
+                    outer = output.rect.unwrap();
+                    row = output.rows[0].1.rect;
+                });
+            }
+            assert!(bounds.contains_rect(outer), "actual popup stays within its navigation capacity");
+            assert_eq!(row.height(), tokens.control_height + tokens.space_2);
+            assert_eq!(row.left() - outer.left(), f32::from(Menu::frame().inner_margin.left) + Menu::frame().stroke.width);
+            assert_eq!(outer.right() - row.right(), f32::from(Menu::frame().inner_margin.right) + Menu::frame().stroke.width);
         }
     }
 }
@@ -416,21 +625,33 @@ fn navigation_board_popup_width_includes_its_border_and_padding() {
 /// a short one is drawn whole.
 #[test]
 fn a_long_menu_row_label_ends_in_an_ellipsis_inside_its_row() {
+    crate::navigation_slots::install();
     use crate::ui_kit::*;
-    let ctx = crate::ui_kit::test_support::context();
     for (label, selected, cut) in [
         ("Perspective while orbiting, ortho on faces", false, true),
         ("Perspective while orbiting, ortho on faces", true, true),
         ("Show tool at cursor", true, false),
     ] {
+        let ctx = bar_test_context();
         let mut row = Rect::NOTHING;
-        let output = crate::ui_kit::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
-            navigation_menu(ui, NAV_POPUP_WIDTH, |ui| {
-                let mut item = NavigationMenuRow::new("row", label, "select");
-                item.selected = selected;
-                row = item.show(ui).rect;
-            });
-        });
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(crate::ui_kit::test_support::raw_frame(
+                &ctx,
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 240.0))), ..Default::default() },
+                |ui| {
+                    Menu::show(ui, NAV_POPUP_WIDTH, |ui| {
+                        // Exercise the runtime definition adapter with literal captions, independent
+                        // of the active locale or synthetic command identity.
+                        let _labels = solidcraft_ui_text::resolved_labels();
+                        let mut item = Item::action("row", label, "select");
+                        item.checked = selected.then_some(true);
+                        row = MenuItem::from_item(&item, false).show(ui).rect;
+                    });
+                },
+            ));
+        }
+        let output = output.unwrap();
         let text = crate::ui_kit::test_support::text_shapes(&output).find(|t| t.galley.text() == label).unwrap_or_else(|| panic!("{label} is drawn"));
         assert_eq!(text.galley.elided, cut, "{label}");
         let end = row.right() - NAV_MENU_INSET - if selected { solidcraft_theme::Tokens::get().space_14 } else { 0.0 };
@@ -441,7 +662,8 @@ fn a_long_menu_row_label_ends_in_an_ellipsis_inside_its_row() {
 
 #[test]
 fn navigation_board_position_aliases_migrate_and_editor_alignment_follows_position() {
-    use crate::navigation_bar_view::editor_layout;
+    crate::navigation_slots::install();
+    use crate::ui_kit::nav_bar_layout::editor_layout;
     use crate::ui_kit::*;
     let stage = Rect::from_min_size(pos2(100.0, 200.0), vec2(640.0, NAV_STAGE_HEIGHT));
     for (legacy, current, position) in
@@ -453,7 +675,7 @@ fn navigation_board_position_aliases_migrate_and_editor_alignment_follows_positi
         for size in [NavigationSize::Compact, NavigationSize::Regular] {
             let bar = NavigationBar { size, ..bar.clone() };
             let preview = editor_layout(stage, &bar, |_| 0.0);
-            let live = measure(stage, &bar, NavCaps::MODEL, |_| 0.0);
+            let live = measure(stage, &bar, |slot| NavCaps::MODEL.shows(slot), |_| 0.0);
             assert_eq!(preview.rect.bottom(), stage.bottom() - NAV_BORDER - NAV_STAGE_INSET);
             let top = editor_layout(stage, &NavigationBar { edge: NavigationEdge::Top, ..bar.clone() }, |_| 0.0);
             assert_eq!(top.rect.top(), stage.top() + NAV_BORDER + NAV_STAGE_INSET);
@@ -474,174 +696,14 @@ fn navigation_board_position_aliases_migrate_and_editor_alignment_follows_positi
 
 #[test]
 fn navigation_board_drops_menu_value_text_before_folding_slots() {
+    crate::navigation_slots::install();
     let mut bar = NavigationBar { slots: vec!["pan".into(), "visual_style".into(), "display".into()], ..Default::default() };
     bar.slot_options.insert("visual_style".into(), SlotOptions { shows: MenuDisplay::IconAndValue });
-    let wide = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 200.0)), &bar, NavCaps::MODEL, |_| 120.0);
+    let wide = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 200.0)), &bar, |slot| NavCaps::MODEL.shows(slot), |_| 120.0);
     assert!(wide.values && wide.overflow.is_empty());
-    let narrow = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 200.0)), &bar, NavCaps::MODEL, |_| 120.0);
+    let narrow = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(220.0, 200.0)), &bar, |slot| NavCaps::MODEL.shows(slot), |_| 120.0);
     assert!(!narrow.values && narrow.overflow.is_empty());
-    let folded = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(100.0, 200.0)), &bar, NavCaps::MODEL, |_| 120.0);
+    let folded = measure(Rect::from_min_size(egui::Pos2::ZERO, vec2(100.0, 200.0)), &bar, |slot| NavCaps::MODEL.shows(slot), |_| 120.0);
     assert!(!folded.values && !folded.overflow.is_empty());
     assert_eq!(folded.more.size(), vec2(32.0, 32.0));
-}
-
-/// The bar component driven with plain data, no app: what each click returns.
-mod component {
-    use super::*;
-    use crate::nav_bar::{Bar, ContextItem, Menu, MenuEntry, MenuRow, NavAction, SlotView, show};
-    use egui::{Event, PointerButton, RawInput};
-
-    fn slot(index: usize, id: &'static str, kind: NavigationKind, x: f32) -> SlotView<'static> {
-        SlotView {
-            index,
-            id,
-            kind,
-            icon: id,
-            text: id.to_owned(),
-            name: id.to_owned(),
-            tip: id.to_owned(),
-            key: None,
-            selected: false,
-            enabled: true,
-            hidden: false,
-            show_text: false,
-            rect: Rect::from_min_size(pos2(x, 304.0), vec2(26.0, 26.0)),
-            alias: None,
-        }
-    }
-
-    /// Fit and Styles on the bar; Zoom and View folded into More.
-    fn bar() -> Bar<'static> {
-        Bar {
-            rect: Rect::from_min_size(pos2(90.0, 300.0), vec2(110.0, 34.0)),
-            size: Default::default(),
-            edge: NavigationEdge::Bottom,
-            idle: NavigationIdle::Always,
-            active: false,
-            slots: vec![
-                slot(0, "fit", NavigationKind::Action, 100.0),
-                SlotView { alias: Some("test:styles"), ..slot(1, "styles", NavigationKind::Menu, 134.0) },
-            ],
-            overflow: vec![slot(2, "zoom", NavigationKind::Action, 0.0), slot(3, "view", NavigationKind::Menu, 0.0)],
-            more: Rect::from_min_size(pos2(168.0, 304.0), vec2(26.0, 26.0)),
-            labels: Default::default(),
-        }
-    }
-
-    /// Styles closes on a pick; View stays open and has a submenu.
-    fn menu(id: &str) -> Menu {
-        match id {
-            "styles" => Menu { entries: vec![MenuEntry::Row(MenuRow::new("wire", "Wire", "", "test:wire"))], close_on_pick: true },
-            "view" => {
-                let mut preset = MenuRow::new("preset", "Preset", "", "test:preset");
-                preset.submenu = vec![MenuRow::new("fast", "Fast", "", "test:fast")];
-                Menu {
-                    entries: vec![
-                        MenuEntry::Heading("Show".into()),
-                        MenuEntry::Row(MenuRow::new("grid", "Grid", "", "test:grid")),
-                        MenuEntry::Separator,
-                        MenuEntry::Row(preset),
-                    ],
-                    close_on_pick: false,
-                }
-            }
-            _ => Menu::default(),
-        }
-    }
-
-    struct Rig {
-        ctx: egui::Context,
-        bar: Bar<'static>,
-    }
-
-    impl Rig {
-        fn new() -> Rig {
-            let rig = Rig { ctx: crate::ui_kit::test_support::context(), bar: bar() };
-            rig.frame(Vec::new());
-            rig
-        }
-
-        fn frame(&self, events: Vec<Event>) -> Option<NavAction> {
-            solidcraft_ui_registry::clear_handles();
-            let mut action = None;
-            crate::ui_kit::test_support::raw_frame(
-                &self.ctx,
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))),
-                    events,
-                    focused: true,
-                    ..Default::default()
-                },
-                |ui| action = show(ui, &self.bar, menu),
-            );
-            action
-        }
-
-        /// A press and release of `button` at `at`, then two quiet frames so a popup it opened is
-        /// measured and placed: what the release returned.
-        fn click_with(&self, at: egui::Pos2, button: PointerButton) -> Option<NavAction> {
-            let press = |pressed| vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }];
-            self.frame(vec![Event::PointerMoved(at)]);
-            let action = self.frame(press(true)).or(self.frame(press(false)));
-            self.frame(Vec::new());
-            self.frame(Vec::new());
-            action
-        }
-
-        fn click(&self, at: egui::Pos2) -> Option<NavAction> {
-            self.click_with(at, PointerButton::Primary)
-        }
-
-        fn click_target(&self, name: &str) -> Option<NavAction> {
-            let at = solidcraft_ui_registry::rect_of(name).expect("the target is drawn").center();
-            self.click(at)
-        }
-
-        fn drawn(&self, name: &str) -> bool {
-            solidcraft_ui_registry::rect_of(name).is_some()
-        }
-    }
-
-    #[test]
-    fn a_slot_or_a_row_of_its_menu_is_returned_and_a_closing_menu_closes() {
-        let rig = Rig::new();
-        assert_eq!(rig.click(pos2(113.0, 317.0)), Some(NavAction::Slot("fit".into())), "an action slot is returned, not run");
-        assert_eq!(rig.click(pos2(147.0, 317.0)), None, "a menu slot opens its menu");
-        assert_eq!(solidcraft_ui_registry::handle_at("test:styles"), Some(pos2(147.0, 317.0)), "a slot's alias names it too");
-        assert_eq!(rig.click_target("test:wire"), Some(NavAction::Item { menu: "styles".into(), item: "wire".into() }));
-        assert!(!rig.drawn("test:wire"), "a pick closes a menu that asks for it");
-    }
-
-    #[test]
-    fn more_returns_a_folded_slot_and_opens_a_folded_menu_that_stays_open() {
-        let rig = Rig::new();
-        assert_eq!(rig.click_target("nav:more"), None);
-        assert_eq!(rig.click_target("nav:slot:zoom"), Some(NavAction::Slot("zoom".into())), "a folded slot is returned");
-        assert!(!rig.drawn("nav:slot:zoom"), "and More closes");
-        rig.click_target("nav:more");
-        assert_eq!(rig.click_target("nav:slot:view"), None, "a folded menu slot opens its menu");
-        assert!(rig.drawn("test:grid") && !rig.drawn("nav:slot:zoom"), "in place of More");
-        assert_eq!(rig.click_target("test:grid"), Some(NavAction::Item { menu: "view".into(), item: "grid".into() }));
-        assert!(rig.drawn("test:grid"), "a menu that does not close on a pick stays open");
-        assert_eq!(rig.click_target("test:preset"), None, "a row with a submenu opens it");
-        assert_eq!(rig.click_target("test:fast"), Some(NavAction::Item { menu: "view".into(), item: "fast".into() }), "a submenu row by its own id");
-    }
-
-    #[test]
-    fn the_context_menus_return_customise_hide_reset_and_remove_with_the_slot_index() {
-        let rig = Rig::new();
-        for (id, item) in [("customise", ContextItem::Customise), ("hide", ContextItem::Hide), ("reset", ContextItem::Reset)] {
-            rig.click_with(pos2(94.0, 317.0), PointerButton::Secondary);
-            assert!(!rig.drawn("nav:context:remove"), "the bar's own menu");
-            assert_eq!(rig.click_target(&format!("nav:context:{id}")), Some(NavAction::Context(item)));
-        }
-        rig.click_with(pos2(147.0, 317.0), PointerButton::Secondary);
-        assert!(!rig.drawn("nav:context:hide"), "a slot's menu");
-        assert_eq!(rig.click_target("nav:context:remove"), Some(NavAction::Context(ContextItem::Remove(1))), "removes the slot at its stored index");
-        rig.click_target("nav:more");
-        rig.frame(vec![Event::PointerMoved(pos2(0.0, 0.0))]);
-        let folded = solidcraft_ui_registry::rect_of("nav:slot:view").expect("More is open").center();
-        rig.click_with(folded, PointerButton::Secondary);
-        assert_eq!(rig.click_target("nav:context:remove"), Some(NavAction::Context(ContextItem::Remove(3))), "a folded slot too");
-    }
 }

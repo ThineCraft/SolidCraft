@@ -13,7 +13,7 @@
 //! tolerance), nothing is taken for an answer: the face is refused, named with the point and the
 //! reason ([`Face::refusal`]).
 
-use std::collections::HashMap;
+use crate::hash::BitsMap;
 use std::sync::Mutex;
 
 use solidcore::eval::plan::EvalSurface;
@@ -26,12 +26,18 @@ pub(crate) struct Face {
     /// How far (mm) a node may lie off the surface's parameter range and still be the face's.
     tolerance: f64,
     /// `(d, other parameter, reach)`, the two numbers by their bits, to the kernel's answer.
-    collapsed: Mutex<HashMap<(usize, u64, u64), bool>>,
+    collapsed: Mutex<BitsMap<(usize, u64, u64), bool>>,
     /// The first point where the kernel could not tell, with its reason.
     refused: Mutex<Option<String>>,
     /// Calls of the kernel's classifier made, for the tests.
     #[cfg(test)]
     asked: std::sync::atomic::AtomicUsize,
+    /// Evaluations of the surface through the face ([`Face::derivs`]), for the tests.
+    #[cfg(test)]
+    evaluated: std::sync::atomic::AtomicUsize,
+    /// Divisions made along u and v ([`super::uv::divide`]), for the tests.
+    #[cfg(test)]
+    divided: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl Face {
@@ -41,10 +47,14 @@ impl Face {
             eval,
             kernel,
             tolerance: if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 },
-            collapsed: Mutex::new(HashMap::new()),
+            collapsed: Mutex::new(BitsMap::default()),
             refused: Mutex::new(None),
             #[cfg(test)]
             asked: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            evaluated: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            divided: [const { std::sync::atomic::AtomicUsize::new(0) }; 2],
         }
     }
 
@@ -94,7 +104,7 @@ impl Face {
             return Ok(w);
         }
         // How far the node lies off the range, at the surface's speed along each parameter there.
-        let Some((_, su, sv)) = self.eval.derivs(on[0], on[1]) else {
+        let Some((_, su, sv)) = self.eval.derivs(on[0], on[1]).map(crate::vec::k3) else {
             return Err(format!("the surface does not evaluate at {on:?}"));
         };
         let off = (w[0] - on[0]).abs() * su.length() + (w[1] - on[1]).abs() * sv.length();
@@ -134,7 +144,7 @@ impl Face {
         Ok(answer)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(usize, u64, u64), bool>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BitsMap<(usize, u64, u64), bool>> {
         // The map holds only finished answers, so one left by a panicking thread is sound.
         self.collapsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -143,6 +153,33 @@ impl Face {
     #[cfg(test)]
     pub(crate) fn asked(&self) -> usize {
         self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The evaluator's point and derivatives, counted.
+    #[cfg(test)]
+    pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(solidcore::Vec3, solidcore::Vec3, solidcore::Vec3)> {
+        self.evaluated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.eval.derivs(u, v).map(crate::vec::k3)
+    }
+
+    /// Evaluations made so far.
+    #[cfg(test)]
+    pub(crate) fn evaluated(&self) -> usize {
+        self.evaluated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One more division along `d`.
+    #[cfg(test)]
+    pub(crate) fn count_division(&self, d: usize) {
+        if let Some(n) = self.divided.get(d) {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Divisions made so far along u and v.
+    #[cfg(test)]
+    pub(crate) fn divided(&self) -> [usize; 2] {
+        self.divided.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -158,12 +195,12 @@ impl std::ops::Deref for Face {
 pub(crate) fn kernel_form(s: &EvalSurface) -> solidcore::eval::EvalSurface {
     use solidcore::eval::{EvalCurve, EvalSurface as K};
     match s {
-        EvalSurface::Plane { origin, du, dv } => K::Plane { origin: *origin, du: *du, dv: *dv },
-        EvalSurface::Nurbs { degree, knots, count, ctrl, .. } => K::nurbs(*degree, knots.clone(), *count, ctrl.clone()),
+        EvalSurface::Plane { origin, du, dv } => K::Plane { origin: (*origin).into(), du: (*du).into(), dv: (*dv).into() },
+        EvalSurface::Nurbs { degree, knots, count, ctrl, closed } => K::nurbs_closed(*degree, knots.clone(), *count, ctrl.clone(), *closed),
         EvalSurface::Revolved { profile, origin, axis, transform, swap } => K::Revolved {
             profile: EvalCurve::new(profile.degree, profile.knots.clone(), profile.ctrl.clone()),
-            origin: *origin,
-            axis: *axis,
+            origin: (*origin).into(),
+            axis: (*axis).into(),
             transform: *transform,
             swap: *swap,
         },
