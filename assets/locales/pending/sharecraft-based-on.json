@@ -1,5 +1,26 @@
 {
   "en": {
     "help.based_on": "Based on SolidCraft by Tangency Labs. This is a modified version, not endorsed by Tangency Labs."
+  },
+  "ar": {
+    "help.based_on": "مبني على SolidCraft من Tangency Labs. هذه نسخة معدّلة لا تعتمدها Tangency Labs."
+  },
+  "de": {
+    "help.based_on": "Basiert auf SolidCraft von Tangency Labs. Dies ist eine geänderte Version, die nicht von Tangency Labs unterstützt wird."
+  },
+  "he": {
+    "help.based_on": "מבוסס על SolidCraft מאת Tangency Labs. זוהי גרסה ששונתה, ללא אישור מטעם Tangency Labs."
+  },
+  "ja": {
+    "help.based_on": "Tangency Labs の SolidCraft をもとにしています。これは改変版であり、Tangency Labs が承認したものではありません。"
+  },
+  "ko": {
+    "help.based_on": "Tangency Labs의 SolidCraft를 기반으로 합니다. 이것은 수정된 버전이며 Tangency Labs가 보증하지 않습니다."
+  },
+  "vi": {
+    "help.based_on": "Dựa trên SolidCraft của Tangency Labs. Đây là phiên bản đã sửa đổi, không được Tangency Labs xác nhận."
+  },
+  "zh": {
+    "help.based_on": "基于 Tangency Labs 的 SolidCraft。这是修改版本，未获 Tangency Labs 认可。"
   }
 }
